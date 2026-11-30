@@ -4,7 +4,7 @@
 
 Before each Grand Prix, Shpeed simulates the race lap by lap, thousands of times. Each run samples car pace, tyre wear, pit strategy, overtakes, safety cars and retirements. From the outcomes it computes the probability of every driver finishing in every position. After the race, it scores that forecast against the official result in public.
 
-> **Project status: Phase 3 of 10 (pace model).** The foundations, read-only API, web app shell, Docker setup, the data pipeline, three baseline models, the walk-forward backtester and the Bayesian pace model are built and tested offline. The first sync against the live data sources and the first real scores come next, then tyres, strategy and the lap-by-lap simulator, so there are no real forecasts yet. See [What works today](#what-works-today) and [ROADMAP.md](ROADMAP.md).
+> **Project status: Phase 8 of 10 (delivery).** Everything from the data pipeline to forecast publishing is built and passes the full test suite locally: three baselines, the Bayesian pace model, tyre and strategy models, the lap-by-lap Monte Carlo simulator with race events, the regulation-reset study, the publishing pipeline and the web app. On the 2021–2022 backtest the simulator scores RPS 0.1249 against 0.1368 for the Plackett–Luce baseline. No live race weekend has run yet (GitHub Actions has not run a job on the repository and `predictions/` is empty), so there are no real forecasts yet; the target is the 2027 season opener. See [What works today](#what-works-today) and [ROADMAP.md](ROADMAP.md).
 >
 > Shpeed is an unofficial project. It is not associated with Formula 1, the FIA or any team.
 
@@ -77,7 +77,7 @@ flowchart LR
    - how often safety cars, retirements and first-lap incidents happen.
 4. **Simulate.** The engine runs the race 10,000 times. Each lap it samples lap times, rolls for events, resolves overtakes and executes pit stops. All runs are vectorised in NumPy and seeded, so results are reproducible.
 5. **Publish and score.** After qualifying, the forecast is published as JSON with its provenance. After the race, it is scored against the official result, and the season scoreboard and calibration chart update.
-6. **Prove it on history first.** A walk-forward backtester replays the 2022–2025 seasons race by race. It uses the same code as the live forecast and cannot see data from after each race's cutoff. A model is only merged if it beats simple baselines; the strongest baseline is a Plackett–Luce ranking model.
+6. **Prove it on history first.** A walk-forward backtester replays past seasons race by race (2021–2022 are recorded so far; 2022–2025 once their laps are synced). It uses the same code as the live forecast and cannot see data from after each race's cutoff. A model is only merged if it beats simple baselines; the strongest baseline is a Plackett–Luce ranking model.
 
 The full design (components, boundaries, data flow and decisions) is in [ARCHITECTURE.md](ARCHITECTURE.md), with hand-drawn diagrams in `docs/architecture/Shpeed Architecture.html`.
 
@@ -92,9 +92,12 @@ The full design (components, boundaries, data flow and decisions) is in [ARCHITE
 | Docker Compose stack (API + web), with a hot-reload development mode | ✅ In place |
 | Data ingestion: `f1sim data sync`, `verify`, `report`, `gc` | ✅ Built and tested; 2021–2022 synced locally |
 | Baselines (grid + noise, Elo, Plackett–Luce) and the walk-forward backtester: `f1sim backtest` with leakage guard, report, benchmark records and regression gate | ✅ Built and tested; real 2021–2022 scores recorded in `benchmarks/` |
-| Pace model: fuel and track-evolution corrections, Bayesian team, engine and driver pace updated after every session (`f1sim pace fit`, `check`, `reference`, `update`), registered as the `pace` predictor | ✅ Built and tested on synthetic seasons; hyperparameters need fitting on real data |
-| Tyre, strategy and event models; Monte Carlo engine | 🔜 Phases 4–6 |
-| Forecast publishing and scoring: `f1sim predict`, `f1sim report score`, lights-out lock (ADR-0011), scheduled race-weekend workflow with retry and alerting | 🔍 Built and tested; waiting for its first live race weekend |
+| Pace model: fuel and track-evolution corrections, Bayesian team, engine and driver pace updated after every session (`f1sim pace fit`, `check`, `reference`, `update`), registered as the `pace` predictor | ✅ Built and tested; hyperparameters fitted on 2021 (`configs/pace_hyper.json`); RPS 0.1312 on 2021–2022 |
+| Tyres and strategy: pooled degradation curves, warm-up, pit loss, team stop times and a strategy chooser (`f1sim tyres fit`, `check`, `windows`) | ✅ Built and tested; held-out stint RMSE 1.07 s on 2022 (`configs/tyre_model.json`) |
+| Monte Carlo race simulator: cumulative-time race state and an ordered pipeline of lap steps, registered as the `simulator` predictor and used by `f1sim predict` | ✅ Built and tested; 10,000 runs of one race in about 5 s; RPS 0.1249 on 2021–2022, the best recorded model |
+| Race events: safety car and VSC, reliability, lap 1, in-race penalties, traffic, rain; each can be switched off (`f1sim backtest --ablate`, `f1sim report ablation`) | ✅ Built; [`docs/ablation.md`](docs/ablation.md) flags the safety car at the edge of the noise band, and the keep-or-drop decision is still open |
+| Regulation-reset study: four prior-handling strategies compared across a reset (`f1sim report recovery`) | 🚧 2022 reset run ([`docs/research/`](docs/research/), [notebook](notebooks/)); 2014 and 2026 declared but not yet synced |
+| Forecast publishing and scoring: `f1sim predict`, `f1sim report score`, lights-out lock (ADR-0011), scheduled race-weekend workflow with retry and alerting | 🔍 Built and tested locally; waiting for its first live race weekend (GitHub Actions runs are currently refused) |
 | Public v1.0 with live forecasts | 🔜 Phase 9, targeted for the 2027 season opener |
 
 ### Publishing a forecast
@@ -134,6 +137,16 @@ docker compose -f compose.yaml -f compose.dev.yaml up --build
 ```
 
 The web app stays on http://localhost:8080 (now the Vite dev server with hot reload), and the API restarts when files in `src/` change. Stop with `Ctrl+C`; remove the containers with `docker compose down`.
+
+Both ports are published on `127.0.0.1` only, so the stack is not reachable from the rest of your network. Three variables adjust it:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SHPEED_WEB_PORT` | `8080` | Host port for the web app |
+| `SHPEED_API_PORT` | `8000` | Host port for the API |
+| `SHPEED_PREDICTIONS` | `./predictions` | Folder mounted read-only as the published forecasts |
+
+For example, if a port is taken (common on Windows), `SHPEED_WEB_PORT=8081 SHPEED_API_PORT=8001 docker compose up --build`. To click through the app with the sample forecasts the end-to-end tests use, run `SHPEED_PREDICTIONS=./frontend/e2e/fixtures/predictions docker compose up`.
 
 ### Option 2: Run locally
 
@@ -183,6 +196,25 @@ uv run f1sim backtest --model pace,plackett_luce --seasons 2024
 
 The model and its design choices are described in [ADR-0006](docs/adr/0006-pace-model.md).
 
+**Fit the tyre and strategy models, then run the simulator** ([ADR-0007](docs/adr/0007-tyres-and-strategy.md), [ADR-0008](docs/adr/0008-race-simulator.md)):
+
+```bash
+uv run f1sim tyres fit                                        # writes configs/tyre_model.json
+uv run f1sim tyres check --seasons 2021 --holdout 2022        # held-out stint RMSE, the Phase 4 gate
+uv run f1sim tyres windows --train 2021 --holdout 2022        # share of real stops inside pit windows
+uv run f1sim backtest --model simulator --seasons 2021-2022
+uv run f1sim backtest --model simulator --seasons 2021-2022 --ablate safety_car,rain
+```
+
+**Research reports** ([ADR-0009](docs/adr/0009-race-events.md), [ADR-0010](docs/adr/0010-regulation-reset-study.md)):
+
+```bash
+uv run f1sim report ablation --seasons 2021-2022              # writes docs/ablation.md
+uv run f1sim report recovery --experiment reg-2022            # writes docs/research/regulation-reset.md
+```
+
+Event components for `--ablate` are `lap1`, `safety_car`, `reliability`, `rain`, `traffic` and `penalties`. Recovery strategies are `full`, `decay`, `reset` and `testing`; experiments are declared in `configs/natural-experiments.yaml`.
+
 **Frontend** (in a second terminal)
 
 ```bash
@@ -203,16 +235,22 @@ cd frontend && pnpm lint && pnpm typecheck && pnpm test && pnpm build
 
 ### Configuration
 
-Settings are read from environment variables prefixed `F1SIM_`, or from a `.env` file (copy `.env.example`).
+Settings are read from environment variables prefixed `F1SIM_`, or from a `.env` file in the repository root (git ignores it). `src/f1sim/settings.py` is the only place they are read.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `F1SIM_DATA_DIR` | `data` | Local data store location |
+| `F1SIM_DATA_DIR` | `data` | Local data store location (`<data_dir>/lake` is DuckLake, `<data_dir>/state` holds fitted model states) |
+| `F1SIM_CACHE_DIR` | `data/cache` | HTTP and FastF1 caches |
 | `F1SIM_PREDICTIONS_DIR` | `predictions` | Where published forecasts are read from and written to |
 | `F1SIM_LOG_LEVEL` | `INFO` | Log level (JSON logs, each run tagged with a `run_id`) |
 | `F1SIM_SEED` | `20261012` | Default random seed |
 | `F1SIM_N_SIMS` | `10000` | Simulations per race |
+| `F1SIM_SIM_TIME_BUDGET_S` | `60.0` | Time budget for one race simulation, in seconds |
 | `F1SIM_CORS_ORIGINS` | `[]` | Browser origins allowed to call the API directly, as a JSON list |
+| `F1SIM_PACE_HYPER_PATH` | `configs/pace_hyper.json` | Fitted pace hyperparameters (built-in defaults while missing) |
+| `F1SIM_TYRE_MODEL_PATH` | `configs/tyre_model.json` | Fitted tyre and strategy model |
+| `F1SIM_RULES_DIR` | `configs/rules` | Folder of `<season>.yaml` season-rules files |
+| `F1SIM_EXPERIMENTS_PATH` | `configs/natural-experiments.yaml` | Natural-experiment manifest for the regulation-reset study |
 
 ## Using the API
 
@@ -272,21 +310,25 @@ shpeed/
 │   │   ├── ports/              interfaces: SourceAdapter, DataReader/Writer, Predictor, LapStep, Publisher
 │   │   ├── engine/             Monte Carlo race loop
 │   │   ├── scoring/            Brier, ranked probability score, calibration
-│   │   └── usecases/           sync, backtest, simulate, score, publish
+│   │   └── usecases/           sync, planning, backtest, predict, simulate, score, publish, scoreboard
 │   ├── adapters/               FastF1, Jolpica, DuckLake store, models, race-mechanic steps, publishers
 │   ├── api/                    read-only FastAPI service
+│   ├── reports/                backtest, data-quality, pit-window, ablation and recovery reports
+│   ├── resources/              data shipped in the wheel: circuits, engine suppliers, team lineage
 │   ├── settings.py             typed settings (the only place env vars are read)
+│   ├── live.py                 wiring for predict and report score
 │   └── cli.py                  command line; wires adapters into the core
 ├── frontend/                   React + TypeScript web app and design system
 ├── schemas/                    JSON Schema shared by backend and frontend
-├── configs/                    season rules, circuits, ID mapping notes
+├── configs/                    season rules, fitted model files, natural experiments, ID mapping notes
 ├── typings/                    type stubs for untyped libraries (used by pyright and Pylance)
 ├── tests/                      unit · property · contract · integration · performance
 ├── predictions/                published forecasts, one JSON file per race
 ├── benchmarks/                 recorded backtest scores per model
 ├── docker/  compose.yaml       container images and the local stack
-├── docs/                       decision records, architecture, planning, guides
-├── notebooks/                  research write-ups
+├── docs/                       decision records, architecture, planning, guides, research, ablation
+├── notebooks/                  research notebooks (regulation-reset study)
+├── scripts/                    developer helpers and the race-weekend runner
 └── data/                       local data store (git-ignored, rebuilt by sync)
 ```
 
@@ -355,7 +397,7 @@ A single pick hides how confident the model is. A probability for every outcome 
 So every forecast is made on the same footing, and so the backtest on past seasons measures exactly what the live system does.
 
 **How accurate is it?**
-Not known yet; finding out is part of the project. Backtest results for 2022–2025, and the live track record from 2027, will be published with every model release.
+On the 2021–2022 backtest (44 races) the simulator scores a ranked probability score of 0.1249, against 0.1368 for the Plackett–Luce baseline; part of that period was used for fitting, so 2022 (0.1292) is the fairer out-of-sample figure. The latest scores are in [`benchmarks/`](benchmarks/README.md). Backtest results for 2022–2025, and the live track record from 2027, will be published with every model release.
 
 **Can I run it without Docker?**
 Yes. See [Option 2: Run locally](#option-2-run-locally).

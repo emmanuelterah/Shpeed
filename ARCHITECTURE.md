@@ -1,6 +1,6 @@
 # Shpeed Architecture
 
-Draft 3 · 11 Oct 2026 · companion to `docs/architecture/Shpeed Architecture.html` (the full diagrams) and `ROADMAP.md` (what gets built when).
+Draft 4 · 30 Nov 2026 · companion to `docs/architecture/Shpeed Architecture.html` (the full diagrams) and `ROADMAP.md` (what gets built when).
 
 Shpeed (`f1sim`) is an open-source F1 race simulator. It fetches public timing data, fits Bayesian models of pace, tyres, strategy and race events, simulates each race lap by lap thousands of times, and publishes a probability for every driver finishing in every position.
 
@@ -97,14 +97,15 @@ Shpeed/
       store/           # DuckLakeStore, InMemoryStore (tests), pandera schemas, writer lock,
                        # FileStateStore (fitted model states, atomic writes)
       models/          # baselines, registry, pace (corrections, filter, NumPyro fit,
-                       # checks, reference); later tyres, strategy, overtaking, hazards
+                       # checks, reference), tyres and tyre priors, strategy, pit stops,
+                       # overtaking, hazards, resets (P7), simulator, ranking fit
       benchmarks.py    # benchmarks/<model>.json records and the regression gate
-      steps/           # lap_time, dirty_air, pit_stop, overtake; later safety_car,
-                       # reliability, lap1 (ADR-0008)
+      steps/           # safety_car, lap_time, lap1, reliability, penalty, dirty_air,
+                       # traffic, rain, pit_stop, overtake (ADR-0008, ADR-0009)
       publishers/      # git_pages (one commit per publish), local_file, index (atomic writes)
       records.py       # JSON Schema validation of published files
     api/               # read-only FastAPI service and its container health check
-    reports/           # backtest reports
+    reports/           # backtest, data quality, pit windows, ablation, recovery
     settings.py        # the only module that reads environment variables
     observability.py   # structlog with run_id
     cli.py             # composition root
@@ -148,9 +149,9 @@ flowchart LR
     UC --> P1 & P2 & P3 & P4 & P5 & P6
   end
   subgraph AR[Adapters]
-    B1[BayesianRaceModel]
+    B1[PacePredictor · SimulatorPredictor]
     B2[PlackettLuce · Elo · GridNoise]
-    B3[LapTime · Overtake · PitStop<br/>SafetyCar · Reliability · Lap1]
+    B3[LapTime · Overtake · PitStop · DirtyAir<br/>SafetyCar · Reliability · Lap1<br/>Penalty · Traffic · Rain]
     B4[GitPagesPublisher]
     B5[LocalFilePublisher · tests]
   end
@@ -210,15 +211,20 @@ Every prediction record stores the snapshot ID it read, so any published forecas
 
 ## 4. Monte Carlo engine
 
-Each lap, for N parallel runs (NumPy arrays of shape N × 22):
+`SimulatorPredictor` (`adapters/models/simulator.py`) samples each run's inputs up front (pace from the posterior, a pit strategy per driver, retirement laps, penalties, whether the race is wet), then the engine (`core/engine/engine.py`) advances N parallel runs (NumPy arrays of shape N × cars) through an ordered pipeline of `LapStep`s each lap:
 
-1. Sample lap times from posterior draws (pace + degradation + driver noise)
-2. Roll events (safety car, VSC, red flag, DNFs)
-3. Resolve overtakes (pace gap, circuit difficulty, dirty air, era-specific overtake aid)
-4. Execute pit stops from each driver's sampled strategy
-5. Update order and gaps → next lap
+1. `SafetyCarStep` — rolls safety car and VSC periods and neutralises the field
+2. `LapTimeStep` — lap time from pace, tyre degradation, fuel burn and compound offset
+3. `Lap1Step` — launch gains and first-lap incidents
+4. `ReliabilityStep` — retirements on their sampled laps
+5. `PenaltyStep` — in-race time penalties
+6. `DirtyAirStep` — time lost following closely
+7. `TrafficStep` — defending and traffic
+8. `RainStep` — wet-weather pace, only when a run is wet
+9. `PitStopStep` — stops from each driver's sampled strategy, with sampled pit loss
+10. `OvertakeStep` — passes resolved in start-of-lap order from the pace gap and circuit difficulty
 
-Seeded and reproducible; target 10,000 runs of one race in under a minute on a laptop, with Numba only if missed. Property tests check a valid ordering every lap, non-negative gaps, and every car finishing or classified DNF.
+The event steps (safety car, lap 1, reliability, penalties, traffic, rain) can each be switched off by name, which is how the ablation runner (`f1sim report ablation`, P6-09) measures what each one is worth. Runs are seeded and reproducible. The budget is 10,000 runs of one race in under a minute on a laptop; the measured time is about 5 s, so Numba has not been needed. Property tests check a valid ordering every lap, non-negative gaps, and every car finishing or classified DNF.
 
 ---
 
@@ -275,18 +281,18 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  B[Browser] -->|:8080| WEB[web · nginx<br/>static frontend build]
+  B[Browser] -->|127.0.0.1:8080| WEB[web · nginx<br/>static frontend build]
   WEB -->|/api/* proxied| API[api · FastAPI + uvicorn<br/>read-only]
   API -->|reads| P[(predictions/<br/>read-only mount)]
-  B -.->|:8000/docs| API
+  B -.->|127.0.0.1:8000/docs| API
 ```
 
 | File | Purpose |
 |---|---|
-| `compose.yaml` | Production-like local stack: `api` on :8000, `web` on :8080; `web` waits until `api` is healthy |
+| `compose.yaml` | Production-like local stack: `api` on :8000, `web` on :8080, both published on 127.0.0.1 only; `web` waits until `api` is healthy. `SHPEED_API_PORT`, `SHPEED_WEB_PORT` and `SHPEED_PREDICTIONS` change the host ports and the mounted predictions folder |
 | `compose.dev.yaml` | Override for development: uvicorn `--reload` with `src/` mounted, Vite dev server on :8080 (same port as production, so no override tags) with `frontend/` mounted; polling on for Windows/macOS bind mounts |
-| `docker/api.Dockerfile` | Multi-stage: `build` (uv, frozen lockfile, `api` extra only) → `runtime` (slim, non-root uid 10001, health check) and `dev` |
-| `docker/web.Dockerfile` | Multi-stage: `deps` (pnpm, frozen lockfile) → `build` (Vite, `VITE_API_URL=/api`) → `runtime` (unprivileged nginx on :8080) and `dev` |
+| `docker/api.Dockerfile` | Multi-stage: `build` (uv 0.13, frozen lockfile, `api` extra only, JSON Schemas bundled into the wheel, long HTTP timeout for large wheels) → `runtime` (slim, non-root uid 10001, health check, forwarded headers trusted only from localhost) and `dev` |
+| `docker/web.Dockerfile` | Multi-stage: `deps` (pnpm, frozen lockfile, IPv4-first DNS for slow networks) → `build` (Vite, `VITE_API_URL=/api`) → `runtime` (unprivileged nginx on :8080, health check on `/healthz`) and `dev` |
 | `docker/nginx.conf` | SPA fallback, `/api` proxy, one-year caching for hashed assets, no-cache for `index.html`, security headers (CSP, nosniff, frame deny) |
 
 Both runtime containers run read-only with a tmpfs `/tmp`, and the API mounts `predictions/` read-only, matching its read-only design. The same frontend build works in two modes: with `VITE_API_URL` set it reads from the API (Docker); without it, from static files (GitHub Pages). CI builds both images, starts the stack and smoke-tests it.
@@ -365,13 +371,13 @@ Calibration screens; the API serves it at `/predictions/index`.
 | Area | Practice |
 |---|---|
 | Testing | Unit; property tests (hypothesis) on matrix and race-state invariants; one contract suite per port; integration on recorded fixtures with the network blocked; backtest regression and performance benchmark for model/engine PRs |
-| CI gates | Ruff, strict pyright, import-linter, 85% coverage on core, pip-audit, RPS regression gate; all required on protected main |
+| CI gates | gitleaks, Ruff, Pylint 10/10, 100-character lines, strict pyright, import-linter, 85% coverage on core, pip-audit, package build checks, frontend lint/types/tests/build, Playwright e2e, Docker build and smoke test, RPS regression gate. Meant to be required on a protected main; `main` is not yet protected and Actions runs are currently refused (see the ROADMAP audit) |
 | Workflow | Trunk-based; branches like `feat/P1-02-fastf1-adapter`; Conventional Commit PR titles with the feature ID; squash merges; PR template with the definition of done |
 | Decisions | ADRs for anything hard to undo (ADR-0001 raw data, ADR-0002 DuckLake, ADR-0003 inference backend) |
 | Reproducibility | uv lockfile, seeded RNG, snapshot ID + model version + git commit on every output |
 | Releases | SemVer, keep-a-changelog, tags build the release, Docker image and PyPI package (trusted publishing) |
 | Observability | structlog JSON with run_id, per-stage timings, alert when a race-weekend run fails twice |
-| Security | No secrets in repo, scoped workflow tokens, Dependabot, pip-audit, non-root Docker image, read-only API |
+| Security | No secrets in repo (gitleaks in CI and pre-commit), actions pinned to commit SHAs, least-privilege workflow permissions, Dependabot, pip-audit and pnpm audit, non-root read-only containers on 127.0.0.1, read-only API |
 | Tracking | Feature IDs from `ROADMAP.md` run through branch, PR, commit and changelog |
 
 ---

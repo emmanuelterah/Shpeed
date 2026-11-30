@@ -52,8 +52,12 @@ uv run pyright
 uv run lint-imports
 uv run pytest
 uv build && uv run twine check --strict dist/* && uv run check-wheel-contents dist/*.whl
-cd frontend && pnpm lint && pnpm typecheck && pnpm test
+cd frontend && pnpm lint && pnpm typecheck && pnpm test && pnpm build
+cd frontend && pnpm test:e2e  # Playwright smoke tests (needs browsers: pnpm exec playwright install)
 ```
+
+The pre-commit hooks also run gitleaks, so a commit containing a secret is refused before it
+leaves your machine.
 
 ## Model changes
 

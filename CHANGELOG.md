@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- Docker: the API image uses uv 0.13 (older uv cannot read the current `uv.lock`), bundles
+  the JSON Schemas into the wheel and allows slow connections five minutes per download; the
+  web image tries IPv4 first with a longer connection timeout so `pnpm install` works on
+  high-latency links.
+
+### Changed
+- `compose.yaml`: host ports and the predictions folder are configurable through
+  `SHPEED_API_PORT`, `SHPEED_WEB_PORT` and `SHPEED_PREDICTIONS`, for example to point the
+  stack at the end-to-end fixtures.
+- Documentation brought up to date with the code: README status and feature table, tyre,
+  simulator and report commands, every `F1SIM_` setting and the Compose variables;
+  ARCHITECTURE layout, lap-step pipeline, Docker and CI sections; config, scripts and docs
+  indexes.
+
 ### Security
 - Dependencies with known advisories upgraded so `pip-audit` and `pnpm audit` pass again:
   filelock 4.2.4 (and `filelock>=4.2.1` as the floor), certifi 2026.10.23, pillow 13.0.0,

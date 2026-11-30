@@ -8,4 +8,8 @@ nav:
   - Architecture: architecture/index.md
   - Guides:
       - Add a component: guides/adding-a-component.md
+  - Results:
+      - Event-component ablation: ablation.md
+      - Regulation-reset study: research/regulation-reset.md
+      - Regulation-reset write-up: research/regulation-reset-writeup.md
   - Decisions: adr/index.md
